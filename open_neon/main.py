@@ -35,7 +35,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
@@ -1351,12 +1350,3 @@ class OpenNeon(nn.Module):
             draft_len=draft_len,
         )
         return first_token, draft_tokens
-
-
-if __name__ == "__main__":
-    cfg = NeonConfig.small()
-    model = OpenNeon(cfg)
-    x = torch.randint(0, cfg.vocab_size, (2, 16))
-    y = torch.randint(0, cfg.vocab_size, (2, 16))
-    out = model(x, targets=y)
-    print(f"Logits: {tuple(out.logits.shape)}, Loss: {out.loss.item():.4f}")
