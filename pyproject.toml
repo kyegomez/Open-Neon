@@ -1,6 +1,6 @@
 [project]
 name = "open-neon"
-version = "0.1.0"
+version = "0.2.0"
 description = "Single-file PyTorch implementation of a Gemini 4 Neon-inspired Sparse MoE Transformer with Gemma 4 hybrid attention, Attention Residuals, optional encoder-free multimodality, and MTP drafter."
 readme = "README.md"
 requires-python = ">=3.10"
