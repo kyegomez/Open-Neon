@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import List, Literal, Optional, Tuple
+from typing import List, Literal, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -526,9 +526,9 @@ class SparseMoE(nn.Module):
             )
         topk_weights = topk_weights.to(x.dtype)
 
-        # Load-balancing auxiliary loss: E * sum_e (f_e * P_e)
+        # Load-balancing auxiliary loss: E * sum_e (f_e * P_e), with sum_e(f_e) == 1
         one_hot = F.one_hot(topk_indices, num_classes=self.num_experts).float()
-        tokens_per_expert = one_hot.sum(dim=1).mean(dim=0)  # (E,)
+        tokens_per_expert = one_hot.mean(dim=(0, 1))  # (E,)
         router_prob_per_expert = router_probs.mean(dim=0)  # (E,)
         aux_loss = self.num_experts * torch.sum(
             tokens_per_expert * router_prob_per_expert
@@ -897,8 +897,15 @@ class MTPDrafter(nn.Module):
             self.clustered_head = None
             self.lm_head = nn.Linear(config.mtp_dim, config.vocab_size, bias=False)
 
-    def _fuse_inputs(self, prev_hidden: Tensor, token_ids: Tensor) -> Tensor:
+    def _fuse_inputs(
+        self,
+        prev_hidden: Tensor,
+        token_ids: Tensor,
+        valid_token_mask: Optional[Tensor] = None,
+    ) -> Tensor:
         tok_emb = self.embed_norm(self.embed_tokens(token_ids))
+        if valid_token_mask is not None:
+            tok_emb = tok_emb * valid_token_mask.unsqueeze(-1).to(tok_emb.dtype)
         h_proj = self.hidden_norm(self.hidden_proj(prev_hidden))
         return self.fusion_proj(torch.cat([tok_emb, h_proj], dim=-1))
 
@@ -907,23 +914,34 @@ class MTPDrafter(nn.Module):
         main_hidden_states: Tensor,
         next_token_ids: Tensor,
         main_last_kv: Tuple[Tensor, Tensor],
-    ) -> Tensor:
+        past_len: int = 0,
+        valid_token_mask: Optional[Tensor] = None,
+        return_cluster_scores: bool = False,
+    ) -> Union[Tensor, Tuple[Tensor, Optional[Tensor]]]:
         """
         Training forward pass (1-step MTP shift aligned across the sequence).
 
         Args:
             main_hidden_states: (B, T, D_main) last-layer activations from main model
             next_token_ids:     (B, T) token IDs at position t+1 (aligned with h_t)
-            main_last_kv:       (K, V) from main model's final global layer, seq len T
+            main_last_kv:       (K, V) from main model's final global layer, seq len past_len + T
+            past_len:           number of cached prefix tokens preceding main_hidden_states
+            return_cluster_scores: if True, also return cluster router scores (or None)
         Returns:
-            logits: (B, T, vocab_size) predicting token t+2 at each position t
+            logits: (B, T, vocab_size) predicting token t+2 at each position t,
+                    or (logits, cluster_scores) when return_cluster_scores=True
         """
         B, T, _ = main_hidden_states.shape
-        x = self._fuse_inputs(main_hidden_states, next_token_ids)
+        x = self._fuse_inputs(
+            main_hidden_states, next_token_ids, valid_token_mask=valid_token_mask
+        )
 
-        # Causal cross-attention mask: MTP position t attends to main KV positions <= t
+        # Causal cross-attention mask: MTP position t attends to main KV positions <= past_len + t
         cross_mask = _build_causal_mask(
-            q_len=T, kv_len=main_last_kv[0].shape[2], device=x.device
+            q_len=T,
+            kv_len=main_last_kv[0].shape[2],
+            device=x.device,
+            past_len=past_len,
         )
 
         for layer in self.layers:
@@ -932,14 +950,19 @@ class MTPDrafter(nn.Module):
             )
 
         x = self.final_norm(x)
+        cluster_scores: Optional[Tensor] = None
         if self.use_clustered_head:
             logits, _ = self.clustered_head(x, full_logits=True)
+            if return_cluster_scores:
+                cluster_scores = self.clustered_head.cluster_proj(x)
         else:
             logits = self.lm_head(x)
 
         if self.config.final_logit_softcap is not None:
             cap = self.config.final_logit_softcap
             logits = torch.tanh(logits / cap) * cap
+        if return_cluster_scores:
+            return logits, cluster_scores
         return logits
 
     @torch.no_grad()
@@ -963,6 +986,16 @@ class MTPDrafter(nn.Module):
             draft_tokens: (B, draft_len) drafted token IDs
             step_logits:  list of length `draft_len` containing logits per draft step
         """
+        if draft_len < 0:
+            raise ValueError(f"draft_len must be non-negative, got {draft_len}.")
+        if draft_len == 0:
+            empty = torch.empty(
+                (last_hidden.shape[0], 0),
+                dtype=first_token.dtype,
+                device=last_hidden.device,
+            )
+            return empty, []
+
         past_self_kvs: List[Optional[Tuple[Tensor, Tensor]]] = [None] * self.depth
         cur_token = first_token
         cur_hidden = last_hidden
@@ -1087,6 +1120,10 @@ class UnifiedMultimodalEmbedder(nn.Module):
             audio_embeds: (B, num_frames, dim)
         """
         if waveforms.ndim == 3:
+            if waveforms.shape[1] != 1:
+                raise ValueError(
+                    f"Expected mono audio of shape (B, L) or (B, 1, L), got {tuple(waveforms.shape)}."
+                )
             waveforms = waveforms.squeeze(1)
         B, L = waveforms.shape
         frame_len = self.audio_frame_samples
@@ -1195,6 +1232,12 @@ class OpenNeon(nn.Module):
                 and (input_ids == self.config.image_token_id).any()
             ):
                 mask = input_ids == self.config.image_token_id
+                counts = mask.sum(dim=1)
+                expected = img_embeds.shape[1]
+                if not torch.all(counts == expected):
+                    raise ValueError(
+                        f"Each sequence must contain exactly {expected} image placeholder tokens, got {counts.tolist()}."
+                    )
                 h = h.clone()
                 h[mask] = img_embeds.reshape(-1, self.config.dim)
             else:
@@ -1207,6 +1250,12 @@ class OpenNeon(nn.Module):
                 and (input_ids == self.config.audio_token_id).any()
             ):
                 mask = input_ids == self.config.audio_token_id
+                counts = mask.sum(dim=1)
+                expected = aud_embeds.shape[1]
+                if not torch.all(counts == expected):
+                    raise ValueError(
+                        f"Each sequence must contain exactly {expected} audio placeholder tokens, got {counts.tolist()}."
+                    )
                 h = h.clone()
                 h[mask] = aud_embeds.reshape(-1, self.config.dim)
             else:
@@ -1282,32 +1331,60 @@ class OpenNeon(nn.Module):
         mtp_logits = None
 
         if targets is not None:
-            lm_loss = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)),
-                targets.reshape(-1),
-                ignore_index=-100,
-            )
+            if (targets != -100).any():
+                lm_loss = F.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)),
+                    targets.reshape(-1),
+                    ignore_index=-100,
+                )
+            else:
+                lm_loss = logits.sum() * 0.0
             loss = lm_loss + self.config.router_aux_loss_coef * total_aux_loss
 
             # Gemma 4 MTP training loss: predict token t+2 from (h_t, token_{t+1})
             if self.mtp_drafter is not None and h0.shape[1] > 1:
                 mtp_hidden = hidden_states[:, :-1, :]
-                mtp_next_toks = targets[:, :-1].clamp(min=0)
-                mtp_targets = targets[:, 1:]
-                # Slice main last-layer KV to matching prefix length T-1
+                valid_prev = targets[:, :-1] != -100
+                mtp_next_toks = targets[:, :-1].masked_fill(~valid_prev, 0)
+                # Do not supervise t+2 from masked/prefix positions where token_{t+1} is unknown
+                mtp_targets = targets[:, 1:].masked_fill(~valid_prev, -100)
+                # Slice main last-layer KV to matching prefix length past_len + T - 1
                 last_k, last_v = present_kvs[-1]
                 mtp_main_kv = (last_k[:, :, :-1, :], last_v[:, :, :-1, :])
+                mtp_past_len = (
+                    past_kvs[-1][0].shape[2]
+                    if (past_kvs is not None and past_kvs[-1] is not None)
+                    else 0
+                )
 
-                mtp_logits = self.mtp_drafter(
+                mtp_logits, cluster_scores = self.mtp_drafter(
                     main_hidden_states=mtp_hidden,
                     next_token_ids=mtp_next_toks,
                     main_last_kv=mtp_main_kv,
+                    past_len=mtp_past_len,
+                    valid_token_mask=valid_prev,
+                    return_cluster_scores=True,
                 )
-                mtp_loss = F.cross_entropy(
-                    mtp_logits.reshape(-1, mtp_logits.size(-1)),
-                    mtp_targets.reshape(-1),
-                    ignore_index=-100,
-                )
+                if (mtp_targets != -100).any():
+                    mtp_loss = F.cross_entropy(
+                        mtp_logits.reshape(-1, mtp_logits.size(-1)),
+                        mtp_targets.reshape(-1),
+                        ignore_index=-100,
+                    )
+                    if cluster_scores is not None:
+                        cluster_size = self.mtp_drafter.clustered_head.cluster_size
+                        cluster_targets = torch.where(
+                            mtp_targets != -100,
+                            mtp_targets // cluster_size,
+                            torch.full_like(mtp_targets, -100),
+                        )
+                        mtp_loss = mtp_loss + F.cross_entropy(
+                            cluster_scores.reshape(-1, cluster_scores.size(-1)),
+                            cluster_targets.reshape(-1),
+                            ignore_index=-100,
+                        )
+                else:
+                    mtp_loss = mtp_logits.sum() * 0.0
                 loss = loss + self.config.mtp_loss_weight * mtp_loss
 
         return NeonOutput(
