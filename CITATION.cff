@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use Open-Neon in your research, please cite it."
+type: software
+title: "Open-Neon: An Open PyTorch Implementation of a Gemini 4 Neon-Inspired Sparse Mixture-of-Experts Transformer"
+authors:
+  - family-names: Gomez
+    given-names: Kye
+    email: kye@swarms.world
+version: 0.2.0
+date-released: 2026-12-16
+url: "https://github.com/kyegomez/Open-Neon"
+repository-code: "https://github.com/kyegomez/Open-Neon"
+keywords:
+  - mixture-of-experts
+  - sparse-moe
+  - transformers
+  - pytorch
+  - gemini
+  - gemma
+  - multimodal
+  - speculative-decoding
+abstract: >-
+  A single-file PyTorch implementation of a Gemini 4 Neon-inspired Sparse
+  Mixture-of-Experts Transformer with Gemma 4 hybrid attention, Attention
+  Residuals, optional encoder-free multimodality, and a multi-token prediction
+  drafter.

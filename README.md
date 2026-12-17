@@ -17,6 +17,8 @@
 
 A single-file PyTorch implementation of an open, research-oriented Gemini 4 Neon-inspired architecture, combining a Sparse Mixture-of-Experts backbone with Gemma 4's hybrid attention, Attention Residuals (AttnRes), optional encoder-free multimodality, and Gemma 4's Multi-Token Prediction (MTP) drafter.
 
+If you use Open-Neon in your research, please [cite it](#citation).
+
 ---
 
 ### Install
@@ -135,7 +137,21 @@ Google DeepMind does not disclose exact parameter counts, layer depths, or activ
 
 ---
 
-### Citations
+### Citation
+
+```bibtex
+@misc{gomez2026openneon,
+  title        = {Open-Neon: An Open PyTorch Implementation of a Gemini 4 Neon-Inspired Sparse Mixture-of-Experts Transformer},
+  author       = {Gomez, Kye},
+  year         = {2026},
+  publisher    = {GitHub},
+  howpublished = {\url{https://github.com/kyegomez/Open-Neon}},
+  note         = {Version 0.2.0. PyPI: \url{https://pypi.org/project/open-neon/}},
+  url          = {https://github.com/kyegomez/Open-Neon}
+}
+```
+
+Open-Neon builds on the following work:
 
 ```bibtex
 @article{gemma42026,
